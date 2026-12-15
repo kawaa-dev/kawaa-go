@@ -1,0 +1,25 @@
+{
+  "success": true,
+  "data": {
+    "job_id": "93a1b16e-1450-42b1-862c-f9f116a1aeb0",
+    "status": "completed",
+    "requested_emails": 3,
+    "partial": true,
+    "total_emails": 2,
+    "processed_emails": 2,
+    "progress_percent": 100,
+    "summary": { "valid": 0, "invalid": 2, "risky": 0, "unknown": 0 },
+    "created_at": "2026-12-10T12:00:00.000Z",
+    "updated_at": "2026-12-10T12:00:05.000Z",
+    "completed_at": "2026-12-10T12:00:05.000Z",
+    "credits_used": 3,
+    "credits_refunded": 1,
+    "billing_status": "refunded",
+    "results": [],
+    "has_more": false,
+    "next_key": null,
+    "results_complete": false,
+    "results_missing": 2,
+    "results_unreadable": 1
+  }
+}

@@ -601,6 +601,15 @@ type JobStatusResult struct {
 	Results []VerificationResult `json:"results,omitempty"`
 	NextKey string               `json:"next_key,omitempty"`
 	HasMore bool                 `json:"has_more,omitempty"`
+	// Partial means some of the original list will never have results.
+	RequestedEmails *int  `json:"requested_emails,omitempty"`
+	Partial         *bool `json:"partial,omitempty"`
+	// ResultsComplete covers processed rows across pages. Nil means unknown.
+	// ResultsMissing counts the shortfall across pages, ResultsUnreadable
+	// counts unreadable rows skipped on this page.
+	ResultsComplete   *bool `json:"results_complete,omitempty"`
+	ResultsMissing    *int  `json:"results_missing,omitempty"`
+	ResultsUnreadable *int  `json:"results_unreadable,omitempty"`
 }
 
 // UnmarshalJSON populates the flat *Count fields from the nested summary

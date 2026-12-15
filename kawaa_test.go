@@ -1053,3 +1053,40 @@ func TestDownloadResultsRejectsUnverifiableExport(t *testing.T) {
 	assert.Nil(t, incomplete.RowsMissing)
 	assert.False(t, incomplete.Retryable())
 }
+
+func TestPathSegmentEncoding(t *testing.T) {
+	var seen []string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.RequestURI)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.RequestURI, "/download?format=csv"):
+			w.Header().Set("Content-Type", "text/csv")
+			_, _ = w.Write([]byte("email,status\n"))
+		case strings.Contains(r.RequestURI, "/download"):
+			_, _ = w.Write([]byte(`{"job_id":"job/1","result_count":0,"complete":true,"expected_rows":0,"rows_missing":0,"results":[]}`))
+		case strings.Contains(r.RequestURI, "/domain/"):
+			_, _ = w.Write([]byte(`{"success":true,"data":{"domain":"example.com","status":"completed","emails":[]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"success":true,"data":{"job_id":"job/1","status":"completed","total_emails":0,"processed_emails":0,"progress_percent":100}}`))
+		}
+	}))
+	defer api.Close()
+
+	client := NewClient("secret-api-key", WithBaseURL(api.URL))
+	_, err := client.GetJobStatus(context.Background(), "../account?x=1#frag", false)
+	require.NoError(t, err)
+	_, err = client.DownloadResults(context.Background(), "../account?x=1#frag")
+	require.NoError(t, err)
+	_, err = client.DownloadResultsCSV(context.Background(), "../account?x=1#frag")
+	require.NoError(t, err)
+	_, err = client.DomainSearch(context.Background(), "../account?x=1#frag")
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{
+		"/v1/jobs/..%2Faccount%3Fx=1%23frag?include_results=false",
+		"/v1/jobs/..%2Faccount%3Fx=1%23frag/download?format=json",
+		"/v1/jobs/..%2Faccount%3Fx=1%23frag/download?format=csv",
+		"/v1/domain/..%2Faccount%3Fx=1%23frag",
+	}, seen)
+}

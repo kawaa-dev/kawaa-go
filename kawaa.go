@@ -43,7 +43,7 @@ const (
 	DefaultPollTimeout = 5 * time.Minute
 
 	// SDKVersion is the current SDK version.
-	SDKVersion = "0.3.4"
+	SDKVersion = "0.4.0"
 )
 
 // Client is the Kawaa API client.
@@ -83,7 +83,7 @@ type ClientOption func(*Client)
 // WithBaseURL sets a custom base URL for the API.
 func WithBaseURL(baseURL string) ClientOption {
 	return func(c *Client) {
-		c.baseURL = baseURL
+		c.baseURL = strings.TrimRight(baseURL, "/")
 	}
 }
 
@@ -207,7 +207,36 @@ func (c *Client) request(ctx context.Context, method, path string, body interfac
 //
 // Every error it returns carries the call's key: an *APIError with
 // IdempotencyKey set, or a *RequestError for anything else.
+type rawHTTPResponse struct {
+	statusCode  int
+	contentType string
+	header      http.Header
+	body        []byte
+}
+
 func (c *Client) send(ctx context.Context, method, path string, body interface{}, query url.Values, idempotencyKey string, charging bool) ([]byte, error) {
+	return c.sendWithRetries(ctx, method, idempotencyKey, charging, func() ([]byte, error) {
+		return c.doRequest(ctx, method, path, body, query, idempotencyKey)
+	})
+}
+
+func (c *Client) sendRaw(ctx context.Context, method, path string, body interface{}, query url.Values, idempotencyKey string, charging bool) (rawHTTPResponse, error) {
+	var raw rawHTTPResponse
+	_, err := c.sendWithRetries(ctx, method, idempotencyKey, charging, func() ([]byte, error) {
+		var reqErr error
+		raw, reqErr = c.doRawRequest(ctx, method, path, body, query, idempotencyKey)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		return raw.body, nil
+	})
+	if err != nil {
+		return rawHTTPResponse{}, err
+	}
+	return raw, nil
+}
+
+func (c *Client) sendWithRetries(ctx context.Context, method, idempotencyKey string, charging bool, attemptFn func() ([]byte, error)) ([]byte, error) {
 	keyed := idempotencyKey != ""
 	replaySafe := keyed || (method == http.MethodGet && !charging)
 
@@ -219,9 +248,10 @@ func (c *Client) send(ctx context.Context, method, path string, body interface{}
 	var lastErr error
 	attempts := 0
 
+	earlierAttemptMayHaveCharged := false
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		attempts = attempt + 1
-		respBody, err := c.doRequest(ctx, method, path, body, query, idempotencyKey)
+		respBody, err := attemptFn()
 		if err == nil {
 			return respBody, nil
 		}
@@ -230,6 +260,15 @@ func (c *Client) send(ctx context.Context, method, path string, body interface{}
 		delay, retry := c.retryAfterFailure(err, attempt, keyed, replaySafe)
 		if !retry || attempt == maxAttempts-1 {
 			break
+		}
+
+		var attemptAPIErr *APIError
+		if errors.As(err, &attemptAPIErr) {
+			if !attemptAPIErr.NothingCharged {
+				earlierAttemptMayHaveCharged = true
+			}
+		} else if !failedBeforeSend(err) {
+			earlierAttemptMayHaveCharged = true
 		}
 
 		timer := time.NewTimer(delay)
@@ -243,6 +282,9 @@ func (c *Client) send(ctx context.Context, method, path string, body interface{}
 
 	var apiErr *APIError
 	if errors.As(lastErr, &apiErr) {
+		if earlierAttemptMayHaveCharged {
+			apiErr.NothingCharged = false
+		}
 		apiErr.IdempotencyKey = idempotencyKey
 		apiErr.Attempts = attempts
 		return nil, apiErr
@@ -310,7 +352,13 @@ func (c *Client) backoff(attempt int) time.Duration {
 	if unit <= 0 {
 		unit = time.Second
 	}
-	return time.Duration(1<<attempt) * unit
+	shift := attempt
+	if shift < 0 {
+		shift = 0
+	} else if shift > 30 {
+		shift = 30
+	}
+	return time.Duration(1<<shift) * unit
 }
 
 // failedBeforeSend reports whether a transport error certainly happened
@@ -347,8 +395,9 @@ func resolveIdempotencyKey(key string) (string, error) {
 	return newIdempotencyKey()
 }
 
-// doRequest performs a single HTTP request.
-func (c *Client) doRequest(ctx context.Context, method, path string, body interface{}, query url.Values, idempotencyKey string) ([]byte, error) {
+// doRawRequest performs a single HTTP request and returns the raw response body
+// and metadata without assuming the body is JSON.
+func (c *Client) doRawRequest(ctx context.Context, method, path string, body interface{}, query url.Values, idempotencyKey string) (rawHTTPResponse, error) {
 	fullURL := c.baseURL + path
 	if len(query) > 0 {
 		fullURL += "?" + query.Encode()
@@ -358,14 +407,14 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body interf
 	if body != nil {
 		jsonBody, err := json.Marshal(body)
 		if err != nil {
-			return nil, fmt.Errorf("failed to marshal request body: %w", err)
+			return rawHTTPResponse{}, fmt.Errorf("failed to marshal request body: %w", err)
 		}
 		bodyReader = bytes.NewReader(jsonBody)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
+		return rawHTTPResponse{}, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	req.Header.Set("X-Api-Key", c.apiKey)
@@ -377,32 +426,49 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body interf
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		// Returned as is: send wraps it in a *RequestError that says the
-		// request failed, how many times, and under which key.
-		return nil, err
+		// Returned as is: sendWithRetries wraps it in a *RequestError that says
+		// the request failed, how many times, and under which key.
+		return rawHTTPResponse{}, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		// Not followed (refuseRedirect), and not retried: the same request
-		// meets the same redirect. send puts the call's key on the error.
-		return nil, redirectRefused(resp)
+		// meets the same redirect. sendWithRetries puts the call's key on the error.
+		return rawHTTPResponse{}, redirectRefused(resp)
 	}
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %w", err)
+		return rawHTTPResponse{}, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if resp.StatusCode >= 400 {
-		return nil, parseAPIError(resp.StatusCode, respBody, resp.Header)
+		return rawHTTPResponse{}, parseAPIError(resp.StatusCode, respBody, resp.Header)
 	}
+
+	return rawHTTPResponse{
+		statusCode:  resp.StatusCode,
+		contentType: resp.Header.Get("Content-Type"),
+		header:      resp.Header.Clone(),
+		body:        respBody,
+	}, nil
+}
+
+// doRequest performs a single HTTP request and unwraps the JSON response envelope.
+func (c *Client) doRequest(ctx context.Context, method, path string, body interface{}, query url.Values, idempotencyKey string) ([]byte, error) {
+	raw, err := c.doRawRequest(ctx, method, path, body, query, idempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+
+	respBody := raw.body
 
 	// Every API answer is a JSON object. Anything else (not JSON, null, a
 	// list) would decode into an empty result for a call that may have been
 	// charged, so it is refused; send puts the call's key on the error.
 	if trimmed := bytes.TrimSpace(respBody); len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
-		return nil, &unreadableBodyError{status: resp.StatusCode}
+		return nil, &unreadableBodyError{status: raw.statusCode}
 	}
 
 	// Unwrap response envelope: { "success": true, "data": { ... } }
@@ -419,7 +485,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body interf
 		if success != nil && !*success {
 			// The API's own failure, even though the status was < 400.
 			// Mapped as data it would read as an empty result.
-			return nil, parseAPIError(resp.StatusCode, respBody, resp.Header)
+			return nil, parseAPIError(raw.statusCode, respBody, raw.header)
 		}
 	}
 
@@ -775,8 +841,15 @@ func (c *Client) VerifyBatchAndWait(ctx context.Context, emails []string, pollIn
 //
 // When includeResults is true the API returns only the FIRST page of
 // results (100 per page); JobStatusResult.NextKey / HasMore describe
-// further pages. Use DownloadResults to fetch the complete result set.
+// further pages. Pass NextKey to GetJobStatusPage to read further pages,
+// or use DownloadResults to fetch the complete result set.
 func (c *Client) GetJobStatus(ctx context.Context, jobID string, includeResults bool) (*JobStatusResult, error) {
+	return c.GetJobStatusPage(ctx, jobID, includeResults, "")
+}
+
+// GetJobStatusPage gets the status of a batch verification job, optionally
+// continuing from a pagination cursor returned in JobStatusResult.NextKey.
+func (c *Client) GetJobStatusPage(ctx context.Context, jobID string, includeResults bool, nextKey string) (*JobStatusResult, error) {
 	query := url.Values{}
 	// The API defaults include_results to true, so send it explicitly.
 	if includeResults {
@@ -784,8 +857,11 @@ func (c *Client) GetJobStatus(ctx context.Context, jobID string, includeResults 
 	} else {
 		query.Set("include_results", "false")
 	}
+	if nextKey != "" {
+		query.Set("next_key", nextKey)
+	}
 
-	respBody, err := c.request(ctx, http.MethodGet, "/v1/jobs/"+jobID, nil, query, "")
+	respBody, err := c.request(ctx, http.MethodGet, "/v1/jobs/"+url.PathEscape(jobID), nil, query, "")
 	if err != nil {
 		return nil, err
 	}
@@ -800,7 +876,7 @@ func (c *Client) GetJobStatus(ctx context.Context, jobID string, includeResults 
 
 // WaitForJob waits for a batch job to complete.
 func (c *Client) WaitForJob(ctx context.Context, jobID string, pollInterval, timeout time.Duration) (*JobStatusResult, error) {
-	if pollInterval == 0 {
+	if pollInterval <= 0 {
 		pollInterval = DefaultPollInterval
 	}
 	if timeout == 0 {
@@ -810,24 +886,20 @@ func (c *Client) WaitForJob(ctx context.Context, jobID string, pollInterval, tim
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
-
 	for {
-		status, err := c.GetJobStatus(ctx, jobID, true)
+		status, err := c.GetJobStatus(ctx, jobID, false)
 		if err != nil {
 			return nil, err
-		}
-
-		if status.IsCompleted() {
-			return status, nil
 		}
 
 		// The status, not settlement: a cancelled job's verdicts are final the moment
 		// it reads `cancelled`, because the worker commits each result under a
 		// condition on the running statuses. Only the refund is still outstanding.
-		if status.IsCancelled() {
-			return status, nil
+		if status.IsCompleted() || status.IsCancelled() {
+			// Fetch full results only once on terminal state; propagate any
+			// error (including 503 RESULT_SUPERSEDED) instead of returning an
+			// apparently complete empty result page.
+			return c.GetJobStatus(ctx, jobID, true)
 		}
 
 		if status.IsFailed() {
@@ -837,10 +909,12 @@ func (c *Client) WaitForJob(ctx context.Context, jobID string, pollInterval, tim
 			return nil, fmt.Errorf("job %s failed", jobID)
 		}
 
+		timer := time.NewTimer(pollInterval)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil, fmt.Errorf("timeout waiting for job %s (progress: %.1f%%): %w", jobID, status.ProgressPercent, ctx.Err())
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }
@@ -855,7 +929,7 @@ func (c *Client) DownloadResults(ctx context.Context, jobID string) (*DownloadRe
 	query := url.Values{}
 	query.Set("format", "json")
 
-	respBody, err := c.request(ctx, http.MethodGet, "/v1/jobs/"+jobID+"/download", nil, query, "")
+	respBody, err := c.request(ctx, http.MethodGet, "/v1/jobs/"+url.PathEscape(jobID)+"/download", nil, query, "")
 	if err != nil {
 		return nil, translateExportConflict(jobID, err)
 	}
@@ -896,41 +970,28 @@ func (c *Client) DownloadResults(ctx context.Context, jobID string) (*DownloadRe
 // other JSON response is an error; JSON must never be handed back as
 // "CSV" (the Content-Type decides, matching the other SDKs' CSV paths).
 func (c *Client) DownloadResultsCSV(ctx context.Context, jobID string) (string, error) {
-	fullURL := c.baseURL + "/v1/jobs/" + jobID + "/download?format=csv"
+	query := url.Values{}
+	query.Set("format", "csv")
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	raw, err := c.sendRaw(ctx, http.MethodGet, "/v1/jobs/"+url.PathEscape(jobID)+"/download", nil, query, "", false)
 	if err != nil {
-		return "", fmt.Errorf("failed to create request: %w", err)
-	}
-	req.Header.Set("X-Api-Key", c.apiKey)
-	req.Header.Set("User-Agent", c.userAgent)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		// Not followed (refuseRedirect); its body is not the export.
-		return "", redirectRefused(resp)
+		return "", translateExportConflict(jobID, err)
 	}
 
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("failed to read response body: %w", err)
-	}
+	if strings.Contains(raw.contentType, "application/json") {
+		var statusEnvelope struct {
+			Success json.RawMessage `json:"success"`
+		}
+		if err := json.Unmarshal(raw.body, &statusEnvelope); err == nil {
+			if ok := optionalBool(statusEnvelope.Success); ok != nil && !*ok {
+				return "", translateExportConflict(jobID, parseAPIError(raw.statusCode, raw.body, raw.header))
+			}
+		}
 
-	if resp.StatusCode >= 400 {
-		return "", translateExportConflict(jobID, parseAPIError(resp.StatusCode, respBody, resp.Header))
-	}
-
-	contentType := resp.Header.Get("Content-Type")
-	if strings.Contains(contentType, "application/json") {
 		// The only legitimate JSON response is the >1000-result envelope
 		// ({download_url, ...}); follow it.
 		var envelope DownloadResult
-		if err := json.Unmarshal(respBody, &envelope); err == nil && envelope.DownloadURL != "" {
+		if err := json.Unmarshal(raw.body, &envelope); err == nil && envelope.DownloadURL != "" {
 			if err := ensureExportComplete(jobID, &envelope); err != nil {
 				return "", err
 			}
@@ -943,7 +1004,7 @@ func (c *Client) DownloadResultsCSV(ctx context.Context, jobID string) (string, 
 		return "", fmt.Errorf("unexpected JSON response for CSV download")
 	}
 
-	return string(respBody), nil
+	return string(raw.body), nil
 }
 
 // translateExportConflict maps the download route's retryable 409 onto the
@@ -1021,7 +1082,7 @@ func (c *Client) fetchDownloadURL(ctx context.Context, downloadURL string) ([]by
 	return io.ReadAll(resp.Body)
 }
 
-// DomainSearch searches for email addresses at a domain.
+// DomainSearch searches common role and department email addresses at a domain.
 //
 // The first uncached call starts an async discovery job and returns
 // Status == "processing" with an empty Emails list; re-call DomainSearch
@@ -1029,7 +1090,7 @@ func (c *Client) fetchDownloadURL(ctx context.Context, downloadURL string) ([]by
 func (c *Client) DomainSearch(ctx context.Context, domain string) (*DomainSearchResult, error) {
 	// Charges 10 credits and honours no Idempotency-Key, so it is never
 	// re-sent after a 5xx or a timeout: the attempt may have been charged.
-	respBody, err := c.send(ctx, http.MethodGet, "/v1/domain/"+domain, nil, nil, "", true)
+	respBody, err := c.send(ctx, http.MethodGet, "/v1/domain/"+url.PathEscape(domain), nil, nil, "", true)
 	if err != nil {
 		return nil, err
 	}

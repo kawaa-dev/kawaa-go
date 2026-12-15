@@ -5,7 +5,7 @@ Go client for the [Kawaa](https://kawaa.com) email verification API.
 ## Features
 
 - Verify single emails or batch lists
-- Domain search (find all emails at a domain)
+- Domain search (search common role and department email addresses at a domain)
 - Email finder (find email by name + company; Starter plan and up)
 - Automatic retries with exponential backoff for rate limits (every method), for connection failures before a request is sent (DNS lookup or dial failed, every method), and for requests that are safe to repeat: GETs that charge nothing, and `Verify`/`VerifyBatch`/`Find`, which send one `Idempotency-Key` per call and reuse it after a timeout, dropped response or 5xx so a retry is not charged twice (set `VerifyOptions.IdempotencyKey` / `FindOptions.IdempotencyKey` to supply your own). `DomainSearch` is a GET that charges 10 credits and takes no key, so it is never re-sent after a 5xx or a timeout. Nothing is retried when the API says a retry may charge again (`APIError.RetryMayChargeAgain`) or that the request is not retryable (`retryable: false`). A `409` with `retryable: true` on a keyed call means a copy under the same key is still running: it is retried with the same key. When the API names a wait (`Retry-After`), it is honoured. When the API asks for longer than `kawaa.MaxRetryAfter` (60 seconds), the call is not retried: the `*APIError` is returned at once with the API's delay in `RetryAfter`, so you decide whether to wait that long. `WithMaxRetries(n)` allows `n` retries after the first attempt, so `WithMaxRetries(0)` sends each request once. When retries run out, the error carries the key (see [Error Handling](#error-handling)) so you can repeat the call with it
 - Context support for cancellation and timeouts
@@ -147,10 +147,10 @@ not what the verification cost, so it is never reported as the cost.
 
 ## Domain Search
 
-Find all email addresses at a company domain:
+Search common role and department email addresses at a domain:
 
 ```go
-result, err := client.DomainSearch(ctx, "stripe.com")
+result, err := client.DomainSearch(ctx, "example.com")
 if err != nil {
     log.Fatal(err)
 }
@@ -170,7 +170,7 @@ for _, email := range result.Emails {
 Find someone's email by name and company. The email finder needs the Starter plan or higher. On the Free plan the API refuses it with `403 PLAN_UPGRADE_REQUIRED` before anything is charged.
 
 ```go
-result, err := client.Find(ctx, "John", "Smith", "company.com")
+result, err := client.Find(ctx, "John", "Smith", "example.com")
 if err != nil {
     log.Fatal(err)
 }
@@ -697,6 +697,16 @@ nil when the row does not state it (a result stored before those columns
 existed). There is no honeypot column.
 
 ### JobStatusResult
+
+A job can reach 100% with unchecked addresses. If `Partial` is true,
+subtract `TotalEmails` from `RequestedEmails` to find how many went unchecked.
+
+When reading results, follow the cursor while `HasMore` is true. On the last
+page of a batch or file job, only `ResultsComplete` set to true confirms
+that you received every processed row. `ResultsMissing` counts missing rows
+across pages. `ResultsUnreadable` counts unreadable rows on this page.
+If a finished job comes back short, wait briefly and read again from the first
+page. Do not submit the list again.
 
 | Field | Type | Description |
 |-------|------|-------------|

@@ -53,6 +53,10 @@ type APIError struct {
 	// client never repeats such a request on its own; check the balance or
 	// the credit history before repeating it.
 	RetryMayChargeAgain bool `json:"-"`
+	// NothingCharged is true when the API stated this error left no charge
+	// standing (error.nothing_charged) and no earlier attempt in the same
+	// call may have been charged. False means "not stated", never "charged".
+	NothingCharged bool `json:"-"`
 	// IdempotencyKey is the Idempotency-Key this call sent on every attempt
 	// (Verify, VerifyBatch, Find), or "" for a call that sends none. Pass it
 	// back (VerifyOptions.IdempotencyKey, FindOptions.IdempotencyKey) to
@@ -302,6 +306,7 @@ func applyRetryGuidance(apiErr *APIError, body []byte) (float64, bool) {
 	}
 	apiErr.RetryRequiresSameIdempotencyKey = fields["retry_requires_same_idempotency_key"] == true
 	apiErr.RetryMayChargeAgain = fields["retry_may_charge_again"] == true
+	apiErr.NothingCharged = fields["nothing_charged"] == true
 	if seconds, ok := fields["retry_after_seconds"].(float64); ok && seconds >= 0 && !math.IsInf(seconds, 0) && !math.IsNaN(seconds) {
 		return seconds, true
 	}

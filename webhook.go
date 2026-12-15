@@ -95,11 +95,21 @@ var (
 	errWebhookSignatureMissing          = errors.New("webhook signature missing")
 	errInvalidWebhookSignature          = errors.New("invalid webhook signature")
 	errInvalidOrExpiredWebhookSignature = errors.New("invalid or expired webhook signature")
+	errWebhookBodyTooLarge              = errors.New("webhook request body exceeds maximum size")
 	errLegacyWebhookSignatureValue      = errors.New("webhook signature is a legacy X-Kawaa-Signature value, which signs no time " +
 		"and can be replayed. Pass the X-Kawaa-Signature-V2 header instead, or pass WithLegacyWebhookSignature() " +
 		"to accept the legacy header")
 	errLegacyOnlyWebhookRequest = errors.New("missing X-Kawaa-Signature-V2 header. The legacy X-Kawaa-Signature header " +
 		"alone is accepted only with WithLegacyWebhookSignature(), because it can be replayed")
+)
+
+// MaxWebhookBodyBytes is the largest webhook request body ParseRequest will
+// read (1 MiB), bounding memory use on unauthenticated webhook endpoints.
+const MaxWebhookBodyBytes int64 = 1 << 20
+
+const (
+	maxSignatureV2HeaderBytes = 8192
+	maxSignatureV2Candidates  = 16
 )
 
 // webhookSecretIsSet reports whether secret can key an HMAC that a forger
@@ -151,12 +161,17 @@ func verifyWebhookSignature(payload []byte, signature, secret string) bool {
 		sig = sig[7:]
 	}
 
-	// The lowercase hex digest is compared byte for byte, so any other input
-	// (non-hex, non-ASCII, trailing characters) is a mismatch, never a panic.
+	if len(sig) != sha256.Size*2 {
+		return false
+	}
+	decoded, err := hex.DecodeString(sig)
+	if err != nil {
+		return false
+	}
+
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(payload)
-	expected := hex.EncodeToString(mac.Sum(nil))
-	return hmac.Equal([]byte(expected), []byte(sig))
+	return hmac.Equal(mac.Sum(nil), decoded)
 }
 
 // isLegacyWebhookSignatureValue reports whether value is shaped like the
@@ -264,11 +279,14 @@ func ParseWebhookUnverified(payload []byte) (*WebhookEvent, error) {
 // request that carries an X-Kawaa-Signature-V2 header is checked against it
 // alone, whatever that option says.
 func (h *WebhookHandler) ParseRequest(r *http.Request) (*WebhookEvent, error) {
-	body, err := io.ReadAll(r.Body)
+	defer r.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(r.Body, MaxWebhookBodyBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read request body: %w", err)
 	}
-	defer r.Body.Close()
+	if int64(len(body)) > MaxWebhookBodyBytes {
+		return nil, errWebhookBodyTooLarge
+	}
 
 	if err := h.checkRequestSignature(body, r.Header); err != nil {
 		return nil, err
@@ -278,8 +296,8 @@ func (h *WebhookHandler) ParseRequest(r *http.Request) (*WebhookEvent, error) {
 
 // HTTPHandler returns an http.HandlerFunc that processes webhooks. It checks
 // each request exactly as ParseRequest does and answers 401 when the
-// signature check fails, 400 for a body that is not a webhook, and 500 when
-// handler returns an error.
+// signature check fails, 413 when the body exceeds MaxWebhookBodyBytes,
+// 400 for a body that is not a webhook, and 500 when handler returns an error.
 func (h *WebhookHandler) HTTPHandler(handler func(*WebhookEvent) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -291,6 +309,8 @@ func (h *WebhookHandler) HTTPHandler(handler func(*WebhookEvent) error) http.Han
 		if err != nil {
 			if isSignatureError(err) {
 				http.Error(w, err.Error(), http.StatusUnauthorized)
+			} else if errors.Is(err, errWebhookBodyTooLarge) {
+				http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
 			} else {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 			}
@@ -444,6 +464,9 @@ func verifyWebhookSignatureV2(payload []byte, header, secret string, tolerance t
 // no t or more than one, a t that is not 1 to 15 ASCII digits, no v1, or a v1
 // that is not 64 hex characters. Other keys are ignored.
 func parseWebhookSignatureV2(header string) (timestamp int64, literal string, signatures [][]byte, ok bool) {
+	if len(header) > maxSignatureV2HeaderBytes {
+		return 0, "", nil, false
+	}
 	// Only ASCII space and tab (HTTP's optional whitespace) are trimmed, the
 	// same in every Kawaa SDK, so they accept and reject the same headers.
 	header = strings.Trim(header, " \t")
@@ -469,7 +492,7 @@ func parseWebhookSignatureV2(header string) (timestamp int64, literal string, si
 			seenTimestamp = true
 			timestamp, literal = parsed, value
 		case "v1":
-			if len(value) != sha256.Size*2 {
+			if len(signatures) >= maxSignatureV2Candidates || len(value) != sha256.Size*2 {
 				return 0, "", nil, false
 			}
 			decoded, err := hex.DecodeString(value)

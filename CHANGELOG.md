@@ -5,6 +5,11 @@ yet list every change made since 0.1.1.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-15
+
+- Job status distinguishes unchecked addresses from missing results. Read `RequestedEmails` and `Partial` for the submitted list, and `ResultsComplete`, `ResultsMissing` and `ResultsUnreadable` for results. Use `GetJobStatusPage` to continue reading. Use named fields in `JobStatusResult` literals to accommodate the new fields.
+- A failed final read when waiting for a job now reports the error instead of returning a summary with no results.
+
 ## [0.3.4] - 2026-11-18
 
 ### Added

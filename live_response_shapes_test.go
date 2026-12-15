@@ -2,7 +2,7 @@ package kawaa
 
 // The fields the API actually sends survive parsing.
 //
-// The fixtures in testdata/responses are production response bodies
+// The fixtures in testdata/responses include production response bodies
 // (captured 2026-10-01 with test accounts and test addresses). A
 // verification's SMTP reply is verification.smtp_message and
 // verification.smtp_code; VerificationDetails read smtp_response, which only
@@ -23,6 +23,34 @@ func readResponseFixture(t *testing.T, name string) []byte {
 	body, err := os.ReadFile(sharedFixture("responses", name))
 	require.NoError(t, err)
 	return body
+}
+
+func TestJobCoverage(t *testing.T) {
+	var envelope struct {
+		Data JobStatusResult `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(readResponseFixture(t, "job-partial.json"), &envelope))
+	job := envelope.Data
+	assert.Equal(t, 2, job.TotalEmails)
+	assert.True(t, job.IsSettled())
+	assert.False(t, job.HasMore)
+	require.NotNil(t, job.RequestedEmails)
+	require.NotNil(t, job.Partial)
+	require.NotNil(t, job.ResultsComplete)
+	require.NotNil(t, job.ResultsMissing)
+	require.NotNil(t, job.ResultsUnreadable)
+	assert.Equal(t, 3, *job.RequestedEmails)
+	assert.True(t, *job.Partial)
+	assert.False(t, *job.ResultsComplete)
+	assert.Equal(t, 2, *job.ResultsMissing)
+	assert.Equal(t, 1, *job.ResultsUnreadable)
+	for _, raw := range []string{`{}`, `{"results_complete":null}`} {
+		var unknown JobStatusResult
+		require.NoError(t, json.Unmarshal([]byte(raw), &unknown))
+		assert.Nil(t, unknown.ResultsComplete)
+		assert.Nil(t, unknown.Partial)
+		assert.Nil(t, unknown.ResultsMissing)
+	}
 }
 
 func TestLiveVerifyResponseKeepsTheSMTPReply(t *testing.T) {
