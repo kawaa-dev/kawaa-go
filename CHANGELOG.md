@@ -5,6 +5,13 @@ yet list every change made since 0.1.1.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-16
+
+### Fixed
+
+- `DownloadResultsCSV` recognizes CSV and JSON media types regardless of case and rejects unexpected content such as HTML error pages.
+- Successful response envelopes with non-object `data` raise an error that preserves the idempotency key when one was sent.
+
 ## [0.4.0] - 2026-12-15
 
 - Job status distinguishes unchecked addresses from missing results. Read `RequestedEmails` and `Partial` for the submitted list, and `ResultsComplete`, `ResultsMissing` and `ResultsUnreadable` for results. Use `GetJobStatusPage` to continue reading. Use named fields in `JobStatusResult` literals to accommodate the new fields.

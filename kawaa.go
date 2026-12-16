@@ -43,7 +43,7 @@ const (
 	DefaultPollTimeout = 5 * time.Minute
 
 	// SDKVersion is the current SDK version.
-	SDKVersion = "0.4.0"
+	SDKVersion = "0.4.1"
 )
 
 // Client is the Kawaa API client.
@@ -480,7 +480,11 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body interf
 	if err := json.Unmarshal(respBody, &envelope); err == nil {
 		success := optionalBool(envelope.Success)
 		if success != nil && *success && envelope.Data != nil {
-			return []byte(envelope.Data), nil
+			trimmedData := bytes.TrimSpace(envelope.Data)
+			if len(trimmedData) == 0 || trimmedData[0] != '{' || !json.Valid(trimmedData) {
+				return nil, &unreadableBodyError{status: raw.statusCode}
+			}
+			return trimmedData, nil
 		}
 		if success != nil && !*success {
 			// The API's own failure, even though the status was < 400.
@@ -978,7 +982,8 @@ func (c *Client) DownloadResultsCSV(ctx context.Context, jobID string) (string, 
 		return "", translateExportConflict(jobID, err)
 	}
 
-	if strings.Contains(raw.contentType, "application/json") {
+	mediaType := strings.ToLower(strings.TrimSpace(strings.SplitN(raw.contentType, ";", 2)[0]))
+	if mediaType == "application/json" || strings.HasSuffix(mediaType, "+json") {
 		var statusEnvelope struct {
 			Success json.RawMessage `json:"success"`
 		}
@@ -1002,6 +1007,14 @@ func (c *Client) DownloadResultsCSV(ctx context.Context, jobID string) (string, 
 			return string(content), nil
 		}
 		return "", fmt.Errorf("unexpected JSON response for CSV download")
+	}
+
+	if mediaType != "text/csv" {
+		reported := mediaType
+		if reported == "" {
+			reported = "missing Content-Type"
+		}
+		return "", fmt.Errorf("unexpected Content-Type %q for CSV download (expected text/csv)", reported)
 	}
 
 	return string(raw.body), nil

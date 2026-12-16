@@ -171,3 +171,52 @@ func TestWaitForJobPropagatesTerminalResultsFetchError(t *testing.T) {
 	assert.Equal(t, "RESULT_SUPERSEDED", apiErr.Code)
 	assert.Equal(t, []string{"false", "true"}, includeResultsParams)
 }
+
+func TestDownloadResultsCSVValidatesContentTypeCaseInsensitively(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/jobs/job-html/download":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte("<html>proxy error</html>"))
+		case "/v1/jobs/job-upper-json/download":
+			w.Header().Set("Content-Type", "APPLICATION/JSON; charset=utf-8")
+			_, _ = w.Write([]byte(`{"success":false,"error":{"code":"INTERNAL_ERROR","message":"upstream failed"}}`))
+		case "/v1/jobs/job-upper-csv/download":
+			w.Header().Set("Content-Type", "TEXT/CSV; charset=utf-8")
+			_, _ = w.Write([]byte("email,status\na@example.com,valid\n"))
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient("ev_test_key", WithBaseURL(server.URL), WithMaxRetries(0))
+
+	_, err := client.DownloadResultsCSV(context.Background(), "job-html")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "text/html")
+
+	_, err = client.DownloadResultsCSV(context.Background(), "job-upper-json")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "upstream failed")
+
+	csv, err := client.DownloadResultsCSV(context.Background(), "job-upper-csv")
+	require.NoError(t, err)
+	assert.Equal(t, "email,status\na@example.com,valid\n", csv)
+}
+
+func TestEnvelopeNullDataReturnsErrorWithIdempotencyKey(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true,"data":null}`))
+	}))
+	defer server.Close()
+
+	client := NewClient("ev_test_key", WithBaseURL(server.URL), WithMaxRetries(0))
+	_, err := client.Verify(context.Background(), "a@example.com", VerifyOptions{
+		IdempotencyKey: "idem-null-data-1",
+	})
+	require.Error(t, err)
+	var reqErr *RequestError
+	require.True(t, errors.As(err, &reqErr))
+	assert.Equal(t, "idem-null-data-1", reqErr.IdempotencyKey)
+	assert.Contains(t, err.Error(), "not a JSON object")
+}
